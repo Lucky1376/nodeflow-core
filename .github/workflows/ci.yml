@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*", "[0-9]+.[0-9]+.[0-9]+*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: lucky1376/nodeflow-core
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt required for:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -race -count=1 ./...
+
+      - name: build (linux/amd64)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+        run: go build -trimpath -ldflags="-s -w" -o /tmp/nodeflow-core ./cmd
+
+      - name: shellcheck entrypoint + deploy scripts
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck entrypoint.sh deploy/*.sh
+
+  image:
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Derive version
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check AGENT_VERSION matches the tag
+        if: github.ref_type == 'tag'
+        run: |
+          want="${{ steps.ver.outputs.version }}"
+          got="$(grep -oP '(?<=^ARG AGENT_VERSION=)[0-9].*' Dockerfile | head -1)"
+          [ "$want" = "$got" ] || { echo "::error::tag $want != Dockerfile AGENT_VERSION $got"; exit 1; }
+
+      - name: Log in to GHCR
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.ref_type == 'tag' }}
+          load: ${{ github.ref_type != 'tag' }}
+          build-args: AGENT_VERSION=${{ steps.ver.outputs.version }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.ver.outputs.version }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the built image
+        run: |
+          docker run -d --name smoke --cap-add=NET_ADMIN -e AGENT_TOKEN=ci-token \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.ver.outputs.version }}
+          sleep 8
+          docker logs smoke
+          docker exec smoke curl -fsk -H "Authorization: Bearer ci-token" https://127.0.0.1:9090/health | tee /tmp/h
+          grep -q '"version":"${{ steps.ver.outputs.version }}"' /tmp/h
+          docker exec smoke curl -fsk -H "Authorization: Bearer ci-token" -X POST \
+            --data '{"port":443,"tls_domain":"www.google.com","users":[{"id":"user_1","secret":"00112233445566778899aabbccddeeff"}]}' \
+            https://127.0.0.1:9090/api/v1/mtproxy/sync
+          sleep 5
+          docker exec smoke curl -fsk -H "Authorization: Bearer ci-token" https://127.0.0.1:9090/health | tee /tmp/h2
+          ! grep -q '"degraded"' /tmp/h2
+          docker exec smoke sh -c 'stat -c "%a %n" /etc/3proxy/3proxy_socks.cfg /etc/telemt/telemt.toml' | tee /tmp/p
+          ! grep -qv '^600 ' /tmp/p

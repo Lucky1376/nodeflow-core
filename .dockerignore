@@ -1,0 +1,7 @@
+.git
+.github
+nodeflow-core
+nodeflow-core.exe
+dist
+coverage.out
+README.md
