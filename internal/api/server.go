@@ -106,6 +106,8 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/services/start", s.auth(s.handleServiceStart))
 	mux.HandleFunc("POST /api/v1/services/stop", s.auth(s.handleServiceStop))
 	mux.HandleFunc("POST /api/v1/services/disable", s.auth(s.handleServiceDisable))
+	mux.HandleFunc("POST /api/v1/services/pause", s.auth(s.setPaused(true)))
+	mux.HandleFunc("POST /api/v1/services/resume", s.auth(s.setPaused(false)))
 
 	mux.HandleFunc("GET /api/v1/metrics", s.auth(s.handleMetrics))
 	mux.HandleFunc("GET /api/v1/diagnose", s.auth(s.handleDiagnose))
@@ -215,7 +217,11 @@ func syncHandler[T any](s *Server, spec syncSpec[T]) http.HandlerFunc {
 			return
 		}
 
-		applyErr := spec.apply(req, oldCfg, newCfg)
+		// Разрешаем выдавать и отзывать доступ на паузе, не запуская сервис.
+		var applyErr error
+		if !configurator.Paused(path) {
+			applyErr = spec.apply(req, oldCfg, newCfg)
+		}
 		// Порт соответствует сохранённой конфигурации даже при ошибке apply,
 		// чтобы следующий sync мог применить её без изменения внешних портов.
 		portsErr := s.RefreshServicePorts()

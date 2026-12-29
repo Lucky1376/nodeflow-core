@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -26,6 +27,10 @@ func (s *Server) handleServiceStart(w http.ResponseWriter, r *http.Request) {
 	lock.Lock()
 	defer lock.Unlock()
 
+	if configurator.Paused(spec.ConfigPath) {
+		writeJSONError(w, http.StatusConflict, "service is paused, use resume")
+		return
+	}
 	if err := s.sup.Start(spec.Name, spec.Cmd, spec.Args); err != nil {
 		writeJSONError(w, http.StatusConflict, "%v", err)
 		return
@@ -54,6 +59,9 @@ func (s *Server) handleServiceDisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := disable()
+	if err == nil {
+		err = clearPause(path)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to disable %s: %v", name, err)
 		return
@@ -80,6 +88,13 @@ func (s *Server) disabler(name string) (lockKey, path string, disable func() err
 
 // disableVPN опускает интерфейс и обнуляет его конфиг.
 func disableVPN(vpn configurator.VPNInterface) error {
+	if err := stopVPN(vpn); err != nil {
+		return err
+	}
+	return writeConfigAtomic(vpn.ConfigPath(), nil)
+}
+
+func stopVPN(vpn configurator.VPNInterface) error {
 	if netutils.InterfaceExists(vpn.Interface) {
 		out, err := exec.Command(vpn.QuickTool(), "down", vpn.Interface).CombinedOutput()
 		if err != nil {
@@ -92,7 +107,76 @@ func disableVPN(vpn configurator.VPNInterface) error {
 			}
 		}
 	}
-	return writeConfigAtomic(vpn.ConfigPath(), nil)
+	return nil
+}
+
+func clearPause(path string) error {
+	err := os.Remove(path + ".paused")
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+func (s *Server) setPaused(pause bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		lockKey, path, _, ok := s.disabler(name)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "unknown service")
+			return
+		}
+		lock := s.sup.LockService(lockKey)
+		lock.Lock()
+		defer lock.Unlock()
+		cfg, err := readConfig(path)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "cannot read current config")
+			return
+		}
+		tag := "\"" + revision(cfg) + "\""
+		if tags := r.Header.Values("If-Match"); len(tags) != 1 || tags[0] != tag {
+			writeJSONError(w, http.StatusPreconditionFailed, "service configuration changed")
+			return
+		}
+		err = s.changePause(name, path, pause, len(cfg) != 0)
+		portsErr := s.RefreshServicePorts()
+		if err != nil || portsErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to change service state")
+			return
+		}
+		w.Header().Set("ETag", tag)
+		writeJSON(w, map[string]any{"service": name, "paused": pause})
+	}
+}
+
+func (s *Server) changePause(name, path string, pause, configured bool) error {
+	vpn, tunnel := configurator.VPNByService(name)
+	if pause {
+		if err := writeConfigAtomic(path+".paused", []byte("paused\n")); err != nil {
+			return err
+		}
+		if tunnel {
+			return stopVPN(vpn)
+		}
+		if s.sup.IsRunning(name) {
+			return s.sup.Stop(name)
+		}
+		return nil
+	}
+	if configured {
+		if tunnel {
+			if err := applyWGConfig(vpn); err != nil {
+				return err
+			}
+		} else if !s.sup.IsRunning(name) {
+			spec := configurator.ManagedProcesses[name]
+			if err := s.sup.Start(name, spec.Cmd, spec.Args); err != nil {
+				return err
+			}
+		}
+	}
+	return clearPause(path)
 }
 
 // disableProcess останавливает процесс и обнуляет его конфиг.

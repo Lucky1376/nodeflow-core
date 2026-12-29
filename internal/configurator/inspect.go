@@ -86,11 +86,17 @@ type ServicePort struct {
 // EnabledServicePorts — порты сервисов, включённых на узле прямо сейчас. По ним фаервол
 // решает, что открыть снаружи (firewall.SetServicePorts).
 //
-// «Включён» — значит, конфиг на диске непустой: тот же признак, по которому
-// restoreServices поднимает сервис после рестарта, а /services/disable конфиг обнуляет.
+// У приостановленных сервисов конфиг остаётся на диске, а порт должен быть закрыт.
 // Порт берётся из самого конфига. Если он не разобрался — стандартный внутренний порт:
 // закрыть порт работающему сервису хуже, чем оставить открытым порт выключенного.
-func EnabledServicePorts() []ServicePort { return servicePorts(readFileOrEmpty) }
+func EnabledServicePorts() []ServicePort {
+	return servicePorts(func(path string) []byte {
+		if Paused(path) {
+			return nil
+		}
+		return readFileOrEmpty(path)
+	})
+}
 
 func servicePorts(read func(path string) []byte) []ServicePort {
 	var out []ServicePort

@@ -50,10 +50,16 @@ func ServiceNames() []string {
 	return append(names, ManagedNames()...)
 }
 
-// ConfigPresent отличает заданную конфигурацию от пустого файла, созданного entrypoint.sh.
+// При ошибке чтения маркера не восстанавливаем доступ автоматически.
+func Paused(path string) bool {
+	_, err := os.Stat(path + ".paused")
+	return !os.IsNotExist(err)
+}
+
+// ConfigPresent проверяет, нужно ли поднимать сервис после перезапуска.
 func ConfigPresent(path string) bool {
 	info, err := os.Stat(path)
-	return err == nil && info.Size() > 0
+	return err == nil && info.Size() > 0 && !Paused(path)
 }
 
 // VPNInterface связывает имя сервиса, сетевой интерфейс, инструменты и пути.

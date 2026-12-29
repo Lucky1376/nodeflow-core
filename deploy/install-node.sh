@@ -85,6 +85,7 @@ map_port() {
     if ! [[ $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then die "Проверьте порт $target."; fi
     if [[ -z $old ]]; then
         while [[ " ${ports[*]} " == *" $port "* ]] || { command -v ss >/dev/null && ss -Hlnut | awk '{print $5}' | grep -E "[:.]$port\$" >/dev/null; }; do
+            [[ ${NODE_STRICT_PORTS:-0} != 1 ]] || die "Порт $port для $target уже занят."
             (( ++port <= 65535 )) || die "Нет свободного порта для $target."
         done
     fi

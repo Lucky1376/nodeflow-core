@@ -49,6 +49,62 @@ func TestTokenHash(t *testing.T) {
 	}
 }
 
+func TestPauseAndResume(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.cfg")
+	spec := configurator.ProcessSpec{Name: "pause_test", Cmd: "sleep", Args: []string{"60"}, ConfigPath: path}
+	configurator.ManagedProcesses[spec.Name] = spec
+	defer delete(configurator.ManagedProcesses, spec.Name)
+	s := NewServer(supervisor.NewSupervisor(), sha256.Sum256([]byte(testToken)), "test", 0)
+	defer s.sup.StopAll()
+	s.applyPorts = func(_, _ []int) error { return nil }
+	call := func(action, tag string, want int) {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/api/v1/services/"+action+"?name="+spec.Name, nil)
+		r.Header.Set("Authorization", "Bearer "+testToken)
+		if tag != "" {
+			r.Header.Set("If-Match", tag)
+		}
+		w := httptest.NewRecorder()
+		s.Routes().ServeHTTP(w, r)
+		if w.Code != want || (want == 200 && w.Header().Get("ETag") != tag) {
+			t.Fatalf("%s: %d %v", action, w.Code, w.Header())
+		}
+	}
+	tag := fmt.Sprintf("%q", revision([]byte("first")))
+	if err := writeConfigAtomic(path, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	call("pause", "", 412)
+	call("pause", "stale", 412)
+	call("pause", tag, 200)
+	call("pause", tag, 200)
+	call("start", "", 409)
+	if configurator.ConfigPresent(path) || !configurator.Paused(path) {
+		t.Fatal("paused service must not start on boot")
+	}
+	handler := syncHandler(s, syncSpec[[]byte]{
+		decode: io.ReadAll, lockKey: func([]byte) string { return spec.Name },
+		cfgPath: func([]byte) string { return path }, render: func(b []byte) ([]byte, error) { return b, nil },
+		apply: func(_, _, _ []byte) error { t.Fatal("started during pause"); return nil },
+	})
+	w := httptest.NewRecorder()
+	handler(w, httptest.NewRequest("POST", "/", strings.NewReader("second")))
+	if w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	call("resume", tag, 412)
+	tag = fmt.Sprintf("%q", revision([]byte("second")))
+	call("resume", tag, 200)
+	call("resume", tag, 200)
+	if !configurator.ConfigPresent(path) || !s.sup.IsRunning(spec.Name) {
+		t.Fatal("resume did not restore the service")
+	}
+	call("pause", tag, 200)
+	if s.sup.IsRunning(spec.Name) {
+		t.Fatal("did not stop service")
+	}
+}
+
 func TestConditionalSync(t *testing.T) {
 	s := NewServer(supervisor.NewSupervisor(), sha256.Sum256([]byte(testToken)), "test", 0)
 	s.applyPorts = func(_, _ []int) error { return nil }

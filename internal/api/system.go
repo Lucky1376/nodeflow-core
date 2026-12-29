@@ -15,14 +15,19 @@ import (
 // Контроллер использует instance_id, чтобы обнаружить перезапуск и повторить синхронизацию.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	revisions := make(map[string]string)
+	paused := []string{}
 	for _, name := range configurator.ServiceNames() {
 		_, path, _, _ := s.disabler(name)
+		if configurator.Paused(path) {
+			paused = append(paused, name)
+		}
 		if cfg, err := readConfig(path); err == nil {
 			revisions[name] = revision(cfg)
 		}
 	}
 	resp := map[string]any{
 		"revisions":   revisions,
+		"paused":      paused,
 		"status":      "ok",
 		"version":     s.version,
 		"instance_id": s.instanceID,
