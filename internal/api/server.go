@@ -1,7 +1,11 @@
 package api
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,7 +24,7 @@ import (
 // операции в тестах.
 type Server struct {
 	sup        *supervisor.Supervisor
-	token      string
+	tokenHash  [sha256.Size]byte
 	instanceID string
 	startedAt  int64
 	version    string
@@ -39,14 +43,25 @@ type Server struct {
 	portsMu    sync.Mutex
 }
 
-func NewServer(sup *supervisor.Supervisor, token, instanceID string, startedAt int64) *Server {
+func TokenHash(token, digest string) ([sha256.Size]byte, error) {
+	if token != "" && digest == "" {
+		return sha256.Sum256([]byte(token)), nil
+	}
+	b, err := hex.DecodeString(digest)
+	if token != "" || err != nil || len(b) != sha256.Size {
+		return [sha256.Size]byte{}, errors.New("set either AGENT_TOKEN or a valid AGENT_TOKEN_SHA256")
+	}
+	return [sha256.Size]byte(b), nil
+}
+
+func NewServer(sup *supervisor.Supervisor, tokenHash [sha256.Size]byte, instanceID string, startedAt int64) *Server {
 	version := os.Getenv("AGENT_VERSION")
 	if version == "" {
 		version = "1.0.0"
 	}
 	return &Server{
 		sup:        sup,
-		token:      token,
+		tokenHash:  tokenHash,
 		instanceID: instanceID,
 		startedAt:  startedAt,
 		version:    version,
@@ -112,7 +127,8 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		got := strings.TrimPrefix(header, bearerPrefix)
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+		digest := sha256.Sum256([]byte(got))
+		if got == "" || subtle.ConstantTimeCompare(digest[:], s.tokenHash[:]) != 1 {
 			writeJSONError(w, http.StatusUnauthorized, "invalid token")
 			return
 		}
@@ -189,9 +205,10 @@ func syncHandler[T any](s *Server, spec syncSpec[T]) http.HandlerFunc {
 		}
 
 		path := spec.cfgPath(req)
-		// Ошибку чтения игнорируем сознательно: на холодном старте файла нет, и это
-		// штатный случай — пустой прежний конфиг означает «сравнивать не с чем».
-		oldCfg, _ := os.ReadFile(path)
+		oldCfg, ok := checkRevision(w, r, path, newCfg)
+		if !ok {
+			return
+		}
 
 		if err := writeConfigAtomic(path, newCfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "%v", err)
@@ -213,8 +230,39 @@ func syncHandler[T any](s *Server, spec syncSpec[T]) http.HandlerFunc {
 			return
 		}
 
+		w.Header().Set("ETag", `"`+revision(newCfg)+`"`)
 		writeJSON(w, map[string]string{"status": "synchronized"})
 	}
+}
+
+func revision(cfg []byte) string {
+	if len(cfg) == 0 {
+		return "empty"
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(cfg))
+}
+
+func readConfig(path string) ([]byte, error) {
+	cfg, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return cfg, err
+}
+
+// Под локом сервиса. Повтор после потери ответа безопасен, если записан тот же конфиг.
+func checkRevision(w http.ResponseWriter, r *http.Request, path string, next []byte) ([]byte, bool) {
+	old, err := readConfig(path)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "cannot read current config")
+		return nil, false
+	}
+	if tags := r.Header.Values("If-Match"); len(tags) > 0 &&
+		(len(tags) != 1 || tags[0] != `"`+revision(old)+`"`) && !bytes.Equal(old, next) {
+		writeJSONError(w, http.StatusPreconditionFailed, "service configuration changed")
+		return nil, false
+	}
+	return old, true
 }
 
 // writeConfigAtomic создаёт директорию конфига 0700 и атомарно пишет сам файл 0600.

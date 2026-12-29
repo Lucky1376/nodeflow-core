@@ -38,7 +38,7 @@ func (s *Server) handleServiceStart(w http.ResponseWriter, r *http.Request) {
 // В отличие от stop, disable поддерживает VPN и идемпотентен.
 func (s *Server) handleServiceDisable(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("name")
-	lockKey, disable, ok := s.disabler(name)
+	lockKey, path, disable, ok := s.disabler(name)
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest,
 			"unknown service %q (supported: %s)", name, strings.Join(configurator.ServiceNames(), ", "))
@@ -49,8 +49,11 @@ func (s *Server) handleServiceDisable(w http.ResponseWriter, r *http.Request) {
 	// остановкой и обнулением.
 	lock := s.sup.LockService(lockKey)
 	lock.Lock()
+	defer lock.Unlock()
+	if _, ok := checkRevision(w, r, path, nil); !ok {
+		return
+	}
 	err := disable()
-	lock.Unlock()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to disable %s: %v", name, err)
 		return
@@ -60,18 +63,19 @@ func (s *Server) handleServiceDisable(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "%s disabled, but firewall ports not updated: %v", name, err)
 		return
 	}
+	w.Header().Set("ETag", "\"empty\"")
 	writeJSON(w, map[string]string{"status": "disabled", "service": name})
 }
 
 // disabler возвращает ключ лока и действие выключения для имени сервиса.
-func (s *Server) disabler(name string) (lockKey string, disable func() error, ok bool) {
+func (s *Server) disabler(name string) (lockKey, path string, disable func() error, ok bool) {
 	if vpn, ok := configurator.VPNByService(name); ok {
-		return vpn.Interface, func() error { return disableVPN(vpn) }, true
+		return vpn.Interface, vpn.ConfigPath(), func() error { return disableVPN(vpn) }, true
 	}
 	if spec, ok := configurator.ManagedProcesses[name]; ok {
-		return spec.Name, func() error { return s.disableProcess(spec) }, true
+		return spec.Name, spec.ConfigPath, func() error { return s.disableProcess(spec) }, true
 	}
-	return "", nil, false
+	return "", "", nil, false
 }
 
 // disableVPN опускает интерфейс и обнуляет его конфиг.

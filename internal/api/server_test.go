@@ -1,7 +1,9 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +23,73 @@ import (
 
 const testToken = "s3cret-token"
 
+func TestTokenHash(t *testing.T) {
+	raw, err := TokenHash(testToken, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", raw)
+	fromEnv, err := TokenHash("", digest)
+	if err != nil || raw != fromEnv {
+		t.Fatal("authentication modes disagree")
+	}
+	for _, args := range [][2]string{{"", ""}, {testToken, digest}, {"", "1234"}, {"", strings.Repeat("x", 64)}} {
+		if _, err := TokenHash(args[0], args[1]); err == nil {
+			t.Fatal("accepted invalid token settings")
+		}
+	}
+	ts := newTestServer(t, func(s *Server) { s.tokenHash = fromEnv })
+	if resp := do(t, ts, "GET", "/health", digest, nil); resp.StatusCode != 401 {
+		t.Fatal("accepted digest as bearer token")
+	}
+	resp := do(t, ts, "GET", "/health", testToken, nil)
+	var health struct{ Revisions map[string]string }
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil || len(health.Revisions) != 4 {
+		t.Fatalf("revisions missing: %v", err)
+	}
+}
+
+func TestConditionalSync(t *testing.T) {
+	s := NewServer(supervisor.NewSupervisor(), sha256.Sum256([]byte(testToken)), "test", 0)
+	s.applyPorts = func(_, _ []int) error { return nil }
+	path := filepath.Join(t.TempDir(), "service.cfg")
+	applied := 0
+	handler := syncHandler(s, syncSpec[[]byte]{
+		decode:  io.ReadAll,
+		lockKey: func([]byte) string { return "test" },
+		cfgPath: func([]byte) string { return path },
+		render:  func(b []byte) ([]byte, error) { return b, nil },
+		apply:   func(_, _, _ []byte) error { applied++; return nil },
+	})
+	sync := func(tag, cfg string, status int) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/", strings.NewReader(cfg))
+		if tag != "" {
+			req.Header.Set("If-Match", tag)
+		}
+		w := httptest.NewRecorder()
+		handler(w, req)
+		if w.Code != status {
+			t.Fatalf("got %d, want %d", w.Code, status)
+		}
+		return w.Header().Get("ETag")
+	}
+	first := sync("\"empty\"", "a", 200)
+	if first != fmt.Sprintf("\"%x\"", sha256.Sum256([]byte("a"))) || sync("\"empty\"", "a", 200) != first {
+		t.Fatal("missing or unstable ETag")
+	}
+	sync("\"empty\"", "b", 412)
+	sync("*", "b", 412)
+	if cfg, _ := os.ReadFile(path); string(cfg) != "a" || applied != 2 {
+		t.Fatal("stale update changed state")
+	}
+	sync(first, "b", 200)
+	sync(first, "c", 412)
+	sync("", "legacy", 200)
+	path = filepath.Dir(path)
+	sync("", "bad read", 500)
+}
+
 // newTestServer поднимает агента на httptest. opts правят Server до старта (подмена
 // проверок VPN, запуск сервиса в супервизоре).
 func newTestServer(t *testing.T, opts ...func(*Server)) *httptest.Server {
@@ -28,7 +97,7 @@ func newTestServer(t *testing.T, opts ...func(*Server)) *httptest.Server {
 	sup := supervisor.NewSupervisor()
 	t.Cleanup(sup.StopAll)
 
-	srv := NewServer(sup, testToken, "inst-1", 1700000000)
+	srv := NewServer(sup, sha256.Sum256([]byte(testToken)), "inst-1", 1700000000)
 	// Без подмены degraded читал бы настоящие /etc/wireguard и сеть машины, где идёт тест,
 	// а открытие портов звало бы nft, которого здесь нет.
 	srv.vpnConfigured = func(configurator.VPNInterface) bool { return false }
@@ -231,6 +300,9 @@ func TestNATStatusRouteNotRegistered(t *testing.T) {
 }
 
 func TestSyncRejectsUnknownFields(t *testing.T) {
+	if _, err := configurator.DecodeSocks5SyncRequest(strings.NewReader("{\"port\":1080} {}")); err == nil {
+		t.Fatal("ignored trailing JSON")
+	}
 	ts := newTestServer(t)
 
 	// Неизвестное поле должно давать 400 вместо частичного применения запроса.

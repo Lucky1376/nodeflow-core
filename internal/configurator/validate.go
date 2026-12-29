@@ -110,6 +110,9 @@ func decodeStrict(r io.Reader, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("invalid or too large json: %w", err)
 	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("expected a single json object")
+	}
 	return nil
 }
 

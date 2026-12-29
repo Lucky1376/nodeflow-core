@@ -65,6 +65,6 @@ ENV AGENT_VERSION=${AGENT_VERSION}
 RUN echo "$AGENT_VERSION" > /etc/agent-version
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD curl -fsk -H "Authorization: Bearer ${AGENT_TOKEN}" https://127.0.0.1:9090/health || exit 1
+  CMD test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:9090/health)" = 401 || exit 1
 
 ENTRYPOINT ["/entrypoint.sh"]

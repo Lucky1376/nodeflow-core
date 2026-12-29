@@ -4,8 +4,8 @@ set -e
 AGENT_VERSION="${AGENT_VERSION:-1.0.0}"
 echo "--> [Nodeflow Core] Starting v${AGENT_VERSION}..."
 
-if [ -z "${AGENT_TOKEN:-}" ]; then
-    echo "CRITICAL ERROR: AGENT_TOKEN is missing! The agent cannot start securely."
+if [ -z "${AGENT_TOKEN:-}${AGENT_TOKEN_SHA256:-}" ]; then
+    echo "CRITICAL ERROR: API authentication is missing!"
     exit 1
 fi
 

@@ -30,9 +30,9 @@ func main() {
 	log.Println("Initializing Nodeflow Core...")
 
 	// 1. Получаем токен безопасности
-	agentToken := os.Getenv("AGENT_TOKEN")
-	if agentToken == "" {
-		log.Fatal("CRITICAL: AGENT_TOKEN environment variable is not set. Refusing to start.")
+	tokenHash, err := api.TokenHash(os.Getenv("AGENT_TOKEN"), os.Getenv("AGENT_TOKEN_SHA256"))
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	// Контроллер сравнивает идентификатор между опросами и после его смены
@@ -49,7 +49,7 @@ func main() {
 	metrics.InitSocksLogTailer()
 	startSocksLogRotator(sup)
 
-	// Восстанавливаем сервисы по конфигурациям в writable-слое контейнера:
+	// Восстанавливаем сервисы из сохранённых конфигураций:
 	// сетевые интерфейсы и дочерние процессы после перезапуска нужно создать заново.
 	restoreServices(sup)
 
@@ -59,7 +59,7 @@ func main() {
 		log.Fatalf("Failed to generate or load TLS config: %v", err)
 	}
 
-	srv := api.NewServer(sup, agentToken, instanceID, startedAt)
+	srv := api.NewServer(sup, tokenHash, instanceID, startedAt)
 
 	// Снаружи открываются порты только тех сервисов, у которых есть конфиг: выключенный
 	// (/services/disable) или ни разу не синкнутый сервис отвечает тишиной. Без этого шага
